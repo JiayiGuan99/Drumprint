@@ -1,8 +1,10 @@
-# Drum — 上传歌曲，生成鼓谱
+# Drum — turn a song into drum sheet music
 
-上传一首歌 → 分离出鼓声 → 识别每一下鼓点 → 对齐到节拍网格 → 按难度简化 → 五线谱 (MusicXML) / MIDI。
+**English** | [简体中文](README.zh-CN.md)
 
-## 运行
+Upload a song → isolate the drums → detect every hit → snap to the beat grid → simplify to your difficulty level → sheet music (MusicXML) and MIDI.
+
+## Getting started
 
 ```powershell
 python -m venv .venv
@@ -10,45 +12,47 @@ python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python -m pip install --no-deps demucs==4.0.1
 
-# 网页版
+# Web app
 .venv\Scripts\python -m uvicorn app.server:app --port 8000
-# 打开 http://localhost:8000
+# then open http://localhost:8000
 
-# 命令行
-.venv\Scripts\python -m drumscribe 歌.mp3 -o out --bpm 120
+# Command line
+.venv\Scripts\python -m drumscribe song.mp3 -o out --bpm 120
 ```
 
-第一次分离会自动下载 Demucs 模型 (~80MB)。支持 wav / mp3 / flac / ogg (m4a 需要先转码)。
+The first separation downloads the Demucs model (~80 MB). Supported formats: wav / mp3 / flac / ogg (convert m4a first).
 
-## 流程
+The web page lets you switch difficulty instantly, play the score back alongside the separated drum track, and download MusicXML (opens in MuseScore), MIDI and the drum stem.
 
-| 阶段 | 文件 | 做法 |
+## How it works
+
+| Stage | File | Method |
 |---|---|---|
-| 分离鼓声 | [drumscribe/separate.py](drumscribe/separate.py) | Demucs `htdemucs` 取 drums 音轨；没装 Demucs 时退回 librosa HPSS (效果差很多) |
-| 识别鼓点 | [drumscribe/transcribe.py](drumscribe/transcribe.py) | 多频段谱通量找起音点 → 按各频段能量增量用规则分类：底鼓 / 军鼓 / 踩镲 / 吊镲 / 三个通鼓 |
-| 节拍 | [drumscribe/rhythm.py](drumscribe/rhythm.py) | librosa 节拍跟踪 → 用"1拍底鼓、2/4拍军鼓"的先验找小节线 → 按每拍实际时长量化到 16 分音符网格；补回被军鼓盖住的踩镲 |
-| 难度 | [drumscribe/simplify.py](drumscribe/simplify.py) | 见下表 |
-| 导出 | [drumscribe/export.py](drumscribe/export.py) | MusicXML 标准鼓谱记法 (手在上声部、脚在下声部)；GM 第 10 通道 MIDI |
+| Drum separation | [drumscribe/separate.py](drumscribe/separate.py) | Demucs `htdemucs` drums stem; falls back to librosa HPSS (much worse) if Demucs isn't installed |
+| Hit detection | [drumscribe/transcribe.py](drumscribe/transcribe.py) | Multi-band spectral flux finds onsets → rules on per-band energy increase classify kick / snare / hi-hat / crash / three toms |
+| Rhythm | [drumscribe/rhythm.py](drumscribe/rhythm.py) | librosa beat tracking → bar lines from a "kick on 1, snare on 2 & 4" prior → quantize to a 16th-note grid using each beat's real length; restore hi-hats masked by snare hits |
+| Difficulty | [drumscribe/simplify.py](drumscribe/simplify.py) | See below |
+| Export | [drumscribe/export.py](drumscribe/export.py) | MusicXML in standard drum notation (hands stems up, feet stems down); General MIDI channel 10 |
 
-### 难度规则
+### Difficulty levels
 
-| 难度 | 规则 |
+| Level | Rules |
 |---|---|
-| 专家 | 全部识别结果 |
-| 困难 | 去掉鬼音 (很轻的军鼓)，开镲改为闭镲 |
-| 中等 | 对齐到 8 分音符：16 分踩镲减半，切分的重拍底鼓/军鼓挪到前一个 8 分位，通鼓合并为两个，吊镲只留在拍上 |
-| 简单 | 只在四分音符拍点上：踩镲每拍一下，底鼓/军鼓只保留拍上的，加花改成军鼓，吊镲只在小节第一拍 |
+| Expert | Everything detected |
+| Hard | Ghost notes (very soft snare hits) removed; open hi-hat becomes closed |
+| Medium | 8th-note grid: 16th hi-hats halved, accented syncopated kicks/snares moved to the previous 8th, toms merged to two, crashes only on beats |
+| Easy | Quarter notes only: hi-hat on every beat, kick/snare only on beats, fills become snare hits, crash only on beat 1 of a bar |
 
-所有难度都保证同一时刻最多两只手 (按 吊镲 > 军鼓 > 通鼓 > 踩镲 的优先级取舍)。
+Every level guarantees at most two hands at once (priority: crash > snare > toms > hi-hat).
 
-## 现状与局限
+## Status and limitations
 
-- 识别是信号处理 + 手调规则，**没有训练模型**。测试 ([tests/](tests/)) 用合成鼓声：鼓点基本全对；真实录音会差不少，尤其是通鼓、开镲/叮叮镲 (ride，目前会被当成踩镲)。准确度的大头升级是把 `detect_hits` 换成训练好的鼓谱转写 (ADT) 模型，接口只需返回 `list[Hit]`。
-- 只支持 4/4 拍和 16 分音符网格；三连音、shuffle 会被硬量化。
-- 速度识别可能差一倍 (把 140 认成 70)；知道速度时填上 BPM 能解决。
-- 网页播放用的是浏览器合成的鼓声，可以和分离出的鼓声同时播放来对比。
+- Detection is signal processing plus hand-tuned rules, **not a trained model**. The tests ([tests/](tests/)) use synthesized drums, where almost every hit is right; real recordings will be noticeably worse, especially toms and ride cymbals (currently labelled hi-hat). The biggest accuracy upgrade is replacing `detect_hits` with a trained automatic drum transcription (ADT) model — it only needs to return `list[Hit]`.
+- Only 4/4 time on a 16th-note grid; triplets and shuffle feel get forced onto the straight grid.
+- Tempo may come out at half or double speed (140 read as 70). Entering the BPM fixes this.
+- Web playback uses drums synthesized in the browser; play it together with the separated drum track to compare.
 
-## 测试
+## Tests
 
 ```powershell
 .venv\Scripts\python -m pytest -q
