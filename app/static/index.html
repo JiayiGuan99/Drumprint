@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>鼓谱生成器</title>
+<script src="https://cdn.jsdelivr.net/npm/opensheetmusicdisplay@1.8.9/build/opensheetmusicdisplay.min.js"></script>
+<style>
+  :root { --fg:#1d1d1f; --muted:#6e6e73; --line:#d2d2d7; --accent:#c2410c; --bg:#fafaf9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font: 15px/1.5 system-ui, -apple-system, "Microsoft YaHei", sans-serif; color:var(--fg); background:var(--bg); }
+  main { max-width: 1100px; margin: 0 auto; padding: 32px 20px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 24px; }
+  .card { background:#fff; border:1px solid var(--line); border-radius:12px; padding:20px; margin-bottom:16px; }
+  #drop { border:2px dashed var(--line); border-radius:10px; padding:28px; text-align:center; cursor:pointer; color:var(--muted); }
+  #drop.over { border-color: var(--accent); color: var(--accent); }
+  .row { display:flex; gap:16px; align-items:center; flex-wrap:wrap; margin-top:14px; }
+  label { color: var(--muted); font-size: 14px; }
+  input[type=number], select { padding:6px 8px; border:1px solid var(--line); border-radius:6px; font:inherit; }
+  input[type=number] { width: 90px; }
+  button { font:inherit; padding:8px 16px; border-radius:8px; border:1px solid var(--line); background:#fff; cursor:pointer; }
+  button.primary { background: var(--accent); color:#fff; border-color: var(--accent); }
+  button:disabled { opacity:.5; cursor: default; }
+  .bar { height:8px; background:#eee; border-radius:4px; overflow:hidden; margin-top:12px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition: width .3s; }
+  #status { color: var(--muted); margin-top: 8px; font-size: 14px; }
+  .levels { display:flex; gap:0; border:1px solid var(--line); border-radius:8px; overflow:hidden; }
+  .levels button { border:none; border-radius:0; border-right:1px solid var(--line); }
+  .levels button:last-child { border-right:none; }
+  .levels button.on { background: var(--fg); color:#fff; }
+  #sheet { min-height: 200px; }
+  .stats { color: var(--muted); font-size: 14px; }
+  .hidden { display:none; }
+  a.dl { color: var(--accent); margin-right: 14px; }
+  .err { color: #b91c1c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>鼓谱生成器</h1>
+  <p class="sub">上传一首歌 → 分离鼓声 → 识别鼓点 → 按难度生成鼓谱</p>
+
+  <section class="card" id="uploadCard">
+    <div id="drop">把音频拖到这里，或点击选择文件 (mp3 / wav / flac / ogg)</div>
+    <input type="file" id="file" accept=".mp3,.wav,.flac,.ogg,.aif,.aiff" hidden>
+    <div class="row">
+      <label>速度 BPM (可选) <input type="number" id="bpm" min="40" max="260" placeholder="自动"></label>
+      <label>音源
+        <select id="sep">
+          <option value="auto">完整歌曲 (分离鼓声)</option>
+          <option value="none">已经是纯鼓音轨</option>
+        </select>
+      </label>
+      <button class="primary" id="go" disabled>生成鼓谱</button>
+    </div>
+    <div class="bar"><div id="progress"></div></div>
+    <div id="status"></div>
+  </section>
+
+  <section class="card hidden" id="resultCard">
+    <div class="row" style="margin-top:0; justify-content:space-between">
+      <div class="levels" id="levels"></div>
+      <div>
+        <button id="play">▶ 播放鼓谱</button>
+        <label><input type="checkbox" id="withStem" checked> 同时播放分离出的鼓声</label>
+      </div>
+    </div>
+    <div class="row">
+      <span class="stats" id="stats"></span>
+      <span>
+        <a class="dl" id="dlXml" href="#">下载 MusicXML</a>
+        <a class="dl" id="dlMid" href="#">下载 MIDI</a>
+        <a class="dl" id="dlWav" href="#">下载鼓声音轨</a>
+      </span>
+    </div>
+    <div id="sheet"></div>
+  </section>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const STAGES = { queued:"排队中", loading:"读取音频", separating:"分离鼓声 (第一次会下载模型)", detecting:"识别鼓点", rhythm:"分析节拍", done:"完成" };
+let file = null, jobId = null, level = "medium", score = null, playing = null;
+
+// ---------- upload ----------
+const drop = $("drop");
+drop.onclick = () => $("file").click();
+$("file").onchange = (e) => pick(e.target.files[0]);
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
+drop.ondragleave = () => drop.classList.remove("over");
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); pick(e.dataTransfer.files[0]); };
+function pick(f) { if (!f) return; file = f; drop.textContent = "已选择: " + f.name; $("go").disabled = false; }
+
+$("go").onclick = async () => {
+  $("go").disabled = true;
+  setStatus("上传中…", 0);
+  const fd = new FormData();
+  fd.append("file", file);
+  fd.append("separation", $("sep").value);
+  if ($("bpm").value) fd.append("bpm", $("bpm").value);
+  const r = await fetch("/api/jobs", { method: "POST", body: fd });
+  const j = await r.json();
+  if (!r.ok) { setStatus(j.detail || "上传失败", 0, true); $("go").disabled = false; return; }
+  jobId = j.id;
+  history.replaceState(null, "", "#" + jobId);
+  poll();
+};
+
+function setStatus(text, frac, err) {
+  $("status").textContent = text;
+  $("status").className = err ? "err" : "";
+  $("progress").style.width = (frac * 100).toFixed(0) + "%";
+}
+
+async function poll() {
+  const st = await (await fetch(`/api/jobs/${jobId}`)).json();
+  if (st.state === "error") { setStatus("出错了: " + st.error, 0, true); $("go").disabled = false; return; }
+  setStatus(STAGES[st.stage] || st.stage, st.progress || 0);
+  if (st.state === "done") {
+    const m = st.meta || {};
+    setStatus(`完成 · 分离方式: ${m.separation} · 检测到 ${m.n_hits} 个鼓点`, 1);
+    $("go").disabled = false;
+    showResult();
+  } else setTimeout(poll, 1000);
+}
+
+// ---------- result ----------
+const osmd = new opensheetmusicdisplay.OpenSheetMusicDisplay("sheet", {
+  autoResize: true, drawTitle: true, drawPartNames: false, autoBeam: true,
+  drawingParameters: "compacttight",
+});
+
+async function showResult() {
+  $("resultCard").classList.remove("hidden");
+  const lv = await (await fetch("/api/levels")).json();
+  $("levels").innerHTML = "";
+  for (const l of lv) {
+    const b = document.createElement("button");
+    b.textContent = l.name; b.dataset.id = l.id;
+    b.onclick = () => setLevel(l.id);
+    $("levels").appendChild(b);
+  }
+  $("dlWav").href = `/api/jobs/${jobId}/drums.wav`;
+  setLevel(level);
+}
+
+async function setLevel(l) {
+  stop();
+  level = l;
+  for (const b of $("levels").children) b.classList.toggle("on", b.dataset.id === l);
+  $("dlXml").href = `/api/jobs/${jobId}/score.musicxml?level=${l}`;
+  $("dlMid").href = `/api/jobs/${jobId}/score.mid?level=${l}`;
+  score = await (await fetch(`/api/jobs/${jobId}/score.json?level=${l}`)).json();
+  $("stats").textContent = `${score.bpm} BPM · ${score.n_bars} 小节 · ${score.notes.length} 个音符`;
+  const xml = await (await fetch($("dlXml").href)).text();
+  await osmd.load(xml);
+  osmd.render();
+}
+
+// ---------- playback (Web Audio drum synth, aligned to the detected beats) ----------
+let ctx = null, stemBuf = null, stemFor = null;
+function tickTime(tick) {
+  const tpb = score.ticks_per_beat, bt = score.beat_times;
+  const i = Math.floor(tick / tpb), f = (tick % tpb) / tpb;
+  if (bt.length >= 2) {
+    const per = bt[bt.length - 1] - bt[bt.length - 2];
+    const a = i < bt.length ? bt[i] : bt[bt.length - 1] + per * (i - bt.length + 1);
+    const b = i + 1 < bt.length ? bt[i + 1] : a + per;
+    return a + (b - a) * f;
+  }
+  return score.bar0_time + tick * 60 / score.bpm / tpb;
+}
+function noise(len) {
+  const b = ctx.createBuffer(1, ctx.sampleRate * len, ctx.sampleRate), d = b.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  return b;
+}
+function hit(inst, t, vel) {
+  const g = ctx.createGain(); g.connect(ctx.destination);
+  const v = 0.25 + 0.75 * vel;
+  if (inst === "kick" || inst.startsWith("tom")) {
+    const o = ctx.createOscillator();
+    const f0 = { kick: 140, tom_hi: 260, tom_mid: 200, tom_lo: 150 }[inst], f1 = inst === "kick" ? 45 : f0 * 0.6;
+    o.frequency.setValueAtTime(f0, t); o.frequency.exponentialRampToValueAtTime(f1, t + 0.12);
+    g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.001, t + (inst === "kick" ? 0.3 : 0.4));
+    o.connect(g); o.start(t); o.stop(t + 0.5);
+    return;
+  }
+  const s = ctx.createBufferSource(); s.buffer = noise(1.5);
+  const flt = ctx.createBiquadFilter();
+  let dec = 0.05;
+  if (inst === "snare") { flt.type = "bandpass"; flt.frequency.value = 2500; flt.Q.value = 0.7; dec = 0.18; }
+  else { flt.type = "highpass"; flt.frequency.value = 7000; dec = { hihat: 0.05, open_hihat: 0.35, crash: 1.2, ride: 0.4 }[inst] || 0.1; }
+  g.gain.setValueAtTime(v * (inst === "snare" ? 0.8 : 0.4), t); g.gain.exponentialRampToValueAtTime(0.001, t + dec);
+  s.connect(flt); flt.connect(g); s.start(t); s.stop(t + dec + 0.05);
+}
+async function play() {
+  ctx = ctx || new AudioContext();
+  await ctx.resume();
+  const t0 = ctx.currentTime + 0.3, offset = score.bar0_time;
+  const nodes = [];
+  if ($("withStem").checked) {
+    if (stemFor !== jobId) {
+      $("play").textContent = "加载中…";
+      stemBuf = await ctx.decodeAudioData(await (await fetch(`/api/jobs/${jobId}/drums.wav`)).arrayBuffer());
+      stemFor = jobId;
+    }
+    const src = ctx.createBufferSource(); src.buffer = stemBuf;
+    const g = ctx.createGain(); g.gain.value = 0.6; src.connect(g); g.connect(ctx.destination);
+    src.start(t0, offset); nodes.push(src);
+  }
+  for (const n of score.notes) hit(n.inst, t0 + tickTime(n.tick) - offset, n.vel);
+  const end = tickTime(score.n_bars * score.ticks_per_beat * score.beats_per_bar) - offset;
+  playing = { nodes, timer: setTimeout(stop, (end + 1) * 1000) };
+  $("play").textContent = "■ 停止";
+}
+function stop() {
+  if (!playing) return;
+  clearTimeout(playing.timer);
+  playing.nodes.forEach((n) => n.stop());
+  if (ctx) { ctx.close(); ctx = null; stemFor = null; }  // also cancels scheduled synth hits
+  playing = null;
+  $("play").textContent = "▶ 播放鼓谱";
+}
+$("play").onclick = () => (playing ? stop() : play());
+
+// Re-open a finished job from the URL hash.
+if (location.hash.length > 1) { jobId = location.hash.slice(1); poll(); }
+</script>
+</body>
+</html>

@@ -1,0 +1,22 @@
+# Install torch first, matching your GPU (here CUDA 12.4):
+#   pip install torch==2.5.1 torchaudio==2.5.1 --index-url https://download.pytorch.org/whl/cu124
+# Then:  pip install -r requirements.txt
+#        pip install --no-deps demucs==4.0.1   (its metadata pins an old torchaudio; the code runs fine on 2.5)
+librosa>=0.10
+soundfile>=0.12
+numpy
+scipy
+mido
+fastapi
+uvicorn[standard]
+python-multipart
+# demucs runtime deps
+dora-search
+einops
+julius
+lameenc
+openunmix
+pyyaml
+tqdm
+# dev
+pytest
